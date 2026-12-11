@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Super+H: find the Claude desktop mic button on the monitor under the cursor
+# Super+H: find the Claude desktop mic button in the focused window
 # and click it once (the button toggles recording).
 import ctypes
 import fcntl
@@ -20,16 +20,24 @@ SCALES = (0.8, 0.9, 1.0, 1.1, 1.25)
 MAX_WAIT = 120.0
 
 
-def grabMonitor():
+def grabActiveWindow():
     disp = Gdk.Display.get_default()
     _, px, py = disp.get_default_seat().get_pointer().get_position()
-    g = disp.get_monitor_at_point(px, py).get_geometry()
-    pb = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(), g.x, g.y, g.width, g.height)
+    win = Gdk.Screen.get_default().get_active_window()
+    if win is None:
+        return None, (0, 0), (px, py)
+    root = Gdk.get_default_root_window()
+    f = win.get_frame_extents()
+    x0, y0 = max(f.x, 0), max(f.y, 0)
+    x1, y1 = min(f.x + f.width, root.get_width()), min(f.y + f.height, root.get_height())
+    if x1 <= x0 or y1 <= y0:
+        return None, (0, 0), (px, py)
+    pb = Gdk.pixbuf_get_from_window(root, x0, y0, x1 - x0, y1 - y0)
     w, h, n, stride = pb.get_width(), pb.get_height(), pb.get_n_channels(), pb.get_rowstride()
     buf = pb.get_pixels()
     buf += b'\0' * (h * stride - len(buf))  # last row is not padded to rowstride
     rgb = np.frombuffer(buf, np.uint8).reshape(h, stride)[:, :w * n].reshape(h, w, n)[:, :, :3]
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), g, (px, py)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (x0, y0), (px, py)
 
 
 def findMic(gray):
@@ -69,13 +77,13 @@ try:
 except BlockingIOError:
     raise SystemExit(0)
 
-gray, geom, (px, py) = grabMonitor()
-score, pos = findMic(gray)
+gray, (ox, oy), (px, py) = grabActiveWindow()
+score, pos = findMic(gray) if gray is not None else (-1.0, None)
 if score < THRESHOLD:
     subprocess.run(['notify-send', '-t', '1500', 'Claude mic', f'mic not found (score {score:.2f})'])
     raise SystemExit(1)
 
-xdo('mousemove', geom.x + pos[0], geom.y + pos[1])
+xdo('mousemove', ox + pos[0], oy + pos[1])
 xdo('click', '--clearmodifiers', 1)  # Super+click would start a window drag
 xdo('mousemove', px, py)
 t0 = time.time()
