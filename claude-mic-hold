@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# Super+H: find the Claude desktop mic button on the monitor under the cursor
+# and click it once (the button toggles recording).
+import ctypes
+import fcntl
+import subprocess
+import time
+from pathlib import Path
+
+import cv2
+import gi
+import numpy as np
+
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk
+
+TEMPLATE = Path.home() / '.local/share/claude-mic/mic.png'
+THRESHOLD = 0.75  # lower if the icon is missed, raise if it clicks the wrong spot
+SCALES = (0.8, 0.9, 1.0, 1.1, 1.25)
+MAX_WAIT = 120.0
+
+
+def grabMonitor():
+    disp = Gdk.Display.get_default()
+    _, px, py = disp.get_default_seat().get_pointer().get_position()
+    g = disp.get_monitor_at_point(px, py).get_geometry()
+    pb = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(), g.x, g.y, g.width, g.height)
+    w, h, n, stride = pb.get_width(), pb.get_height(), pb.get_n_channels(), pb.get_rowstride()
+    buf = pb.get_pixels()
+    buf += b'\0' * (h * stride - len(buf))  # last row is not padded to rowstride
+    rgb = np.frombuffer(buf, np.uint8).reshape(h, stride)[:, :w * n].reshape(h, w, n)[:, :, :3]
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), g, (px, py)
+
+
+def findMic(gray):
+    tpl = cv2.imread(str(TEMPLATE), cv2.IMREAD_GRAYSCALE)
+    best = (-1.0, None)
+    for s in SCALES:
+        t = cv2.resize(tpl, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED))
+        if score > best[0]:
+            best = (score, (loc[0] + t.shape[1] // 2, loc[1] + t.shape[0] // 2))
+    return best
+
+
+x11 = ctypes.cdll.LoadLibrary('libX11.so.6')
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_ubyte * 32]
+dpy = x11.XOpenDisplay(None)
+keyH = x11.XKeysymToKeycode(dpy, 0x68)  # XK_h
+keymap = (ctypes.c_ubyte * 32)()
+
+
+def hDown():
+    x11.XQueryKeymap(dpy, keymap)
+    return keymap[keyH // 8] >> (keyH % 8) & 1
+
+
+def xdo(*args):
+    subprocess.run(['xdotool', *map(str, args)], check=False)
+
+
+# Key autorepeat runs this script again while H is held; a second click would
+# stop the recording, so later runs exit while the first one holds the lock.
+lock = open('/tmp/claude-mic.lock', 'w')
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(0)
+
+gray, geom, (px, py) = grabMonitor()
+score, pos = findMic(gray)
+if score < THRESHOLD:
+    subprocess.run(['notify-send', '-t', '1500', 'Claude mic', f'mic not found (score {score:.2f})'])
+    raise SystemExit(1)
+
+xdo('mousemove', geom.x + pos[0], geom.y + pos[1])
+xdo('click', '--clearmodifiers', 1)  # Super+click would start a window drag
+xdo('mousemove', px, py)
+t0 = time.time()
+while hDown() and time.time() - t0 < MAX_WAIT:
+    time.sleep(0.02)
